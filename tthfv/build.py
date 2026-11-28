@@ -168,6 +168,10 @@ class BuildResult:
     # Set on an earlier record that was kept because a later rebuild of the same inputs was cut short and ended worse
     # (no bitstream, or a slower main clock): when, how it was cut short, and why this record was kept. See _settle.
     rebuild_note: str = ""
+    # NEXTPNR_TIMEOUT of the run, only if a nextpnr attempt was killed at it (a verdict on that seed, see _build); else
+    # None, as in every older record. Not part of inputs_sha256 (that would redo every build): _cached reuses such a
+    # record only while NEXTPNR_TIMEOUT is still this value.
+    nextpnr_timeout: int | None = None
 
 
 class _Budget:
@@ -287,7 +291,6 @@ def _inputs_digest(
         "max_attempts": max_attempts,
         "yosys": {s: _synth_command(s) for s in SYNTH_FLAGS},
         "nextpnr": {f"{r['synth']}/{r['seed']}": _pnr_flags(design.clock_hz, r["seed"]) for r in RECIPES},
-        "nextpnr_timeout": NEXTPNR_TIMEOUT,  # a kill at the full timeout is a verdict (see _build), so it is an input
         "report": ["nextpnr --report", "yosys stat -json"],
         "recipes": list(RECIPES),
         "limits": limits,
@@ -594,6 +597,8 @@ def _cached(out: Path, digest: str, expected=None) -> BuildResult | None:
     result = _matching(out, digest, expected)
     if result is None or result.timed_out or result.transient:
         return None
+    if result.nextpnr_timeout is not None and result.nextpnr_timeout != NEXTPNR_TIMEOUT:
+        return None  # it holds a verdict of a longer or shorter wait than today's
     if result.status == "synth-fail" and (not isinstance(result.ladder, int) or result.ladder < LADDER):
         return None
     return result
@@ -886,6 +891,11 @@ def _build(
     }
     defs = tuple(defines(_verilator_flags(design)))
     attempts: list[dict] = []
+    # The attempts nextpnr was killed on at its full per-attempt timeout, "<synth>/<seed>: ...". The router livelock
+    # depends only on the placement, which the seed fixes, so with the toolchain pinned it is a verdict on that
+    # recipe, not a transient failure: it sets neither timed_out nor transient, so a result with a hung attempt is
+    # reused like any other while NEXTPNR_TIMEOUT is unchanged (BuildResult.nextpnr_timeout; see _cached).
+    hung: list[str] = []
     pdk: tuple[Path, str, bool] | None = None  # set once yosys has failed for want of PDK cell models
     reset_vlog = False  # set once yosys has failed in a file of the toolchain (RESET_VLOG)
 
@@ -899,6 +909,7 @@ def _build(
             seconds=seconds,
             attempts=attempts,
             timed_out=timed_out,
+            nextpnr_timeout=NEXTPNR_TIMEOUT if hung else None,
             # "unknown" and "disk-free" say nothing lasting about the design (a killed wrapper; a filesystem that other
             # processes were filling): never reused, the next run does the build again
             transient=timed_out or budget.limited in ("unknown", "disk-free"),
@@ -924,11 +935,6 @@ def _build(
     passed = False
     stop: tuple[Status, str] | None = None  # why the sweep ended early
     last_no_fit: dict | None = None
-    # The attempts nextpnr was killed on at its full per-attempt timeout, "<synth>/<seed>: ...". The router livelock
-    # depends only on the placement, which the seed fixes, so with the toolchain pinned it is a verdict on that
-    # recipe, not a transient failure: it sets neither timed_out nor transient, and NEXTPNR_TIMEOUT is part of the
-    # inputs digest, so a result with a hung attempt is reused like any other.
-    hung: list[str] = []
 
     def noted(reason: str) -> str:
         return "; ".join([reason, *hung] if reason else hung)

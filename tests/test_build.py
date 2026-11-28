@@ -462,13 +462,33 @@ def test_a_hung_then_ok_result_is_reused(toolchain, rec, tmp_path, monkeypatch):
     assert len(order(rec)) == 4
 
 
-def test_changing_the_nextpnr_timeout_invalidates_the_reuse(toolchain, rec, tmp_path, monkeypatch):
+def test_a_record_without_the_timeout_field_is_still_reused(toolchain, rec, tmp_path, monkeypatch):
     d = make_design()
     f = make_fetched(tmp_path, design=d)
     build.build(d, f)
+    path = paths.design_dir("build", d.id) / "build.json"
+    data = json.loads(path.read_text())
+    assert data["nextpnr_timeout"] is None  # no attempt was killed: nothing to say
+    del data["nextpnr_timeout"]  # the shape of every record written before the field
+    path.write_text(json.dumps(data))
     monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 123)
     build.build(d, f)
-    assert order(rec) == ["default/1", "default/1"]
+    assert order(rec) == ["default/1"]  # reused whatever the timeout is now
+
+
+def test_a_hung_record_is_reused_only_at_the_same_nextpnr_timeout(toolchain, rec, tmp_path, monkeypatch):
+    hang(monkeypatch, "default/1")
+    d = make_design()
+    f = make_fetched(tmp_path, design=d)
+    r = build.build(d, f)
+    assert r.nextpnr_timeout == 1
+    assert json.loads((paths.design_dir("build", d.id) / "build.json").read_text())["nextpnr_timeout"] == 1
+    build.build(d, f)
+    assert order(rec) == ["default/1", "default/2"]  # same timeout: reused
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 2)
+    monkeypatch.setenv("FAKE_PNR_HANG", "")
+    build.build(d, f)
+    assert order(rec) == ["default/1", "default/2", "default/1"]  # other timeout: rebuilt, and now complete
 
 
 def test_a_hung_seed_then_timing_fail_keeps_the_routed_attempt(toolchain, rec, tmp_path, monkeypatch):

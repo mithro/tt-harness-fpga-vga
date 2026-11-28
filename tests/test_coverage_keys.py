@@ -15,9 +15,7 @@ LIMITS = {"memory": "8G", "tasks": 512, "cpu": "100%"}
 
 # Computed with the code at 58c3c12 (see the docstring).
 PINNED_SCRIPT = "e9d07ec5adc07bfaadd2d9aef619c7385d798dc8c4fc23abf431db90329af4cf"
-PINNED_DIGEST = (
-    "2c1435281105d3e37bf6e47159bee5dfeaf8a96baa6d40b4f9cddfef3404de06"  # + nextpnr_timeout (bd972e1)
-)
+PINNED_DIGEST = "996a855865ab636d9e2b20c89b6e09ee1a6ca5a9368a070ebe834285401b1e51"
 PINNED_SIM_KEY = "33ac555e5960affda5b11b569bbc2d5914a2305ed24b99eedb4d2d7bc8f43d00"
 PINNED_VERILATOR = "2058b5cd91afb179621806337175c6181c47f866950958a331b2d2448fc38966"
 
