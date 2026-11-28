@@ -2,7 +2,7 @@
 """Pinned external inputs."""
 
 VIDEOS_REPO_URL = "https://github.com/mithro/tinytapeout-vga-videos"
-VIDEOS_REPO_COMMIT = "e34bb370241ba344376c5c5c61e5f85d2aeb1908"
+VIDEOS_REPO_COMMIT = "fd6b16f2cb2d3691a0430c2ef02871552b040d25"
 
 OSS_CAD_SUITE_VERSION = "2026-09-14"
 OSS_CAD_SUITE_URL = (
