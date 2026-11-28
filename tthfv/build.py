@@ -287,6 +287,7 @@ def _inputs_digest(
         "max_attempts": max_attempts,
         "yosys": {s: _synth_command(s) for s in SYNTH_FLAGS},
         "nextpnr": {f"{r['synth']}/{r['seed']}": _pnr_flags(design.clock_hz, r["seed"]) for r in RECIPES},
+        "nextpnr_timeout": NEXTPNR_TIMEOUT,  # a kill at the full timeout is a verdict (see _build), so it is an input
         "report": ["nextpnr --report", "yosys stat -json"],
         "recipes": list(RECIPES),
         "limits": limits,
@@ -804,8 +805,9 @@ def _build(
 
     Place-and-route is attempted with up to max_attempts recipes, stopping at the first that meets
     the clock. A no-fit ends the seeds of that synthesis variant, but the next variant is tried.
-    A nextpnr killed on its own timeout (a seed-dependent router livelock) does not end the sweep while the
-    design budget lasts: the next recipe is tried. Any other pnr failure does.
+    A nextpnr killed at its full per-attempt timeout (a seed-dependent router livelock) is a verdict on that
+    recipe: the attempt is pnr-fail, the reason (also kept in the final reason) names it, and the next recipe is
+    tried. A kill cut short by the design budget, and any other pnr failure, ends the sweep.
     Without force, a finished build of identical inputs and settings is reused, unless a tool timeout or
     the design budget cut it short (build.json has timed_out true): the timeouts are not part of the
     inputs, so such a result is redone on the next run.
@@ -922,7 +924,14 @@ def _build(
     passed = False
     stop: tuple[Status, str] | None = None  # why the sweep ended early
     last_no_fit: dict | None = None
-    hung: str | None = None  # why the latest attempt killed on its own timeout failed; the sweep went on
+    # The attempts nextpnr was killed on at its full per-attempt timeout, "<synth>/<seed>: ...". The router livelock
+    # depends only on the placement, which the seed fixes, so with the toolchain pinned it is a verdict on that
+    # recipe, not a transient failure: it sets neither timed_out nor transient, and NEXTPNR_TIMEOUT is part of the
+    # inputs digest, so a result with a hung attempt is reused like any other.
+    hung: list[str] = []
+
+    def noted(reason: str) -> str:
+        return "; ".join([reason, *hung] if reason else hung)
 
     for recipe in RECIPES:
         synth, seed = recipe["synth"], recipe["seed"]
@@ -987,6 +996,8 @@ def _build(
             except (safefile.NotPlainFile, reports.ReportError) as e:
                 stop = ("synth-fail", f"yosys's statistics are unusable: {e}")
                 break
+        full = budget.left >= NEXTPNR_TIMEOUT  # False: the budget cuts this run short of its own timeout
+        was_timed_out = budget.timed_out
         rc, text, report, problem = _place_and_route(
             design, out, synth, seed, budget, reports.has_registers(cells_by_synth[synth]),
             latches=bool(pdk and pdk[2]),
@@ -1008,12 +1019,11 @@ def _build(
             why = problem or ("nextpnr wrote no placed design" if rc == 0 else _why(text, rc, "nextpnr"))
             if rc > 0 and (macro := _hard_macro_reason(text, fetched)):
                 why = f"{macro}: {why}"
-            if rc == -1 and not budget.expired:
-                # Router livelocks depend on the seed: one hung seed says nothing about the next. Go on to the
-                # next recipe. timed_out stays true for the whole build whatever the later attempts do: the
-                # timeout is not part of the inputs, so build.json must never be reused (it is transient).
-                timed_out = True
-                hung = why
+            if rc == -1 and full:
+                budget.timed_out = was_timed_out  # a verdict, not a cut-short run: see hung
+                hung.append(
+                    f"{synth}/{seed}: nextpnr killed after {NEXTPNR_TIMEOUT} s (router did not converge)"
+                )
                 continue
             timed_out = timed_out or rc == -1
             stop = ("pnr-fail", _DESIGN_TIMEOUT if rc == -1 and budget.expired else why)
@@ -1043,9 +1053,9 @@ def _build(
 
     if best is None:
         if stop:
-            return finish(stop[0], stop[1], sv2v=reader == "sv2v", sv_reader=reader == "sv")
+            return finish(stop[0], noted(stop[1]), sv2v=reader == "sv2v", sv_reader=reader == "sv")
         if hung:  # every attempt that ran was killed on its timeout, or failed to fit
-            return finish("pnr-fail", hung, sv2v=reader == "sv2v", sv_reader=reader == "sv")
+            return finish("pnr-fail", noted(""), sv2v=reader == "sv2v", sv_reader=reader == "sv")
         if last_no_fit:
             return finish(
                 "no-fit",
@@ -1077,7 +1087,7 @@ def _build(
     )  # fmt: skip
     if rc != 0:
         timed_out = timed_out or rc == -1
-        return finish("pack-fail", _why(text, rc, "icepack"), **known)
+        return finish("pack-fail", noted(_why(text, rc, "icepack")), **known)
     try:  # what the host takes from the tools' directory: only plain files, within bounds
         fd = safefile.open_dir(scratch)
         try:
@@ -1090,17 +1100,17 @@ def _build(
             os.close(fd)
     except safefile.NotPlainFile as e:
         return finish(
-            "pack-fail", f"the tools' output was not a plain file of an expected size: {e}", **known
+            "pack-fail", noted(f"the tools' output was not a plain file of an expected size: {e}"), **known
         )
     safefile.write_file(out / BITSTREAM, data)
     if PREAMBLE not in data[:64]:
         (out / BITSTREAM).unlink()
         return finish(
-            "pack-fail", "bitstream has no iCE40 preamble 7E AA 99 7E in its first 64 bytes", **known
+            "pack-fail", noted("bitstream has no iCE40 preamble 7E AA 99 7E in its first 64 bytes"), **known
         )
     known |= {"bitstream": BITSTREAM, "bitstream_sha256": hashlib.sha256(data).hexdigest()}
     if passed:
-        return finish("ok", **known)
+        return finish("ok", noted(""), **known)
     parts = []
     if best["failing"]:
         shown = ", ".join(f"{n} {hz / 1e6:.2f} MHz" for n, hz in best["failing"][:5])
@@ -1113,8 +1123,7 @@ def _build(
             shown += f" and {len(best['failing_cross']) - 3} more"
         parts.append(f"path(s) between clock domains too slow: {shown}")
     reason = "; ".join(parts) + f" (best of {len(attempts)} attempts, by main-clock fmax)"
-    if hung:
-        reason += f"; an attempt was killed and the sweep went on: {hung}"
+    reason = noted(reason)
     if stop:
         reason += f"; sweep stopped: {stop[1]}"
     return finish("timing-fail", reason, **known)

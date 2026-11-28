@@ -425,44 +425,108 @@ def test_nextpnr_timeout_says_timed_out(toolchain, tmp_path, monkeypatch):
     monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
     monkeypatch.setenv("FAKE_PNR_SLEEP", "5")
     _, r = run(tmp_path)
-    assert r.status == "pnr-fail" and "nextpnr timed out" in r.reason
+    assert r.status == "pnr-fail" and "nextpnr killed after 1 s" in r.reason
+
+
+HUNG1 = "default/1: nextpnr killed after 1 s"
+
+
+def hang(monkeypatch, keys):
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
+    monkeypatch.setenv("FAKE_PNR_HANG", keys)
 
 
 def test_a_hung_seed_does_not_end_the_sweep(toolchain, rec, tmp_path, monkeypatch):
-    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
-    monkeypatch.setenv("FAKE_PNR_HANG", "default/1")
+    hang(monkeypatch, "default/1")
     d, r = run(tmp_path)
     assert r.status == "ok" and r.recipe == {"synth": "default", "seed": 2}
     assert [(a["seed"], a["status"]) for a in r.attempts] == [(1, "pnr-fail"), (2, "ok")]
     assert order(rec) == ["default/1", "default/2"]
-    assert r.timed_out is True  # a timed-out result is never reused
-    assert json.loads((paths.design_dir("build", d.id) / "build.json").read_text())["timed_out"] is True
+    assert HUNG1 in r.reason  # the note names the recipe, the seed and the timeout
+    # a kill at the full timeout is a verdict on the seed: nothing transient about the result
+    assert (r.timed_out, r.transient, r.limited) == (False, False, None)
+    rec_json = json.loads((paths.design_dir("build", d.id) / "build.json").read_text())
+    assert (rec_json["timed_out"], rec_json["transient"], rec_json["limited"]) == (False, False, None)
+
+
+def test_a_hung_then_ok_result_is_reused(toolchain, rec, tmp_path, monkeypatch):
+    hang(monkeypatch, "default/1")
+    d = make_design()
+    f = make_fetched(tmp_path, design=d)
+    first = build.build(d, f)
+    assert first.status == "ok"
+    again = build.build(d, f)
+    assert again.status == "ok" and HUNG1 in again.reason
+    assert order(rec) == ["default/1", "default/2"]  # nothing ran the second time
+    build.build(d, f, force=True)
+    assert len(order(rec)) == 4
+
+
+def test_changing_the_nextpnr_timeout_invalidates_the_reuse(toolchain, rec, tmp_path, monkeypatch):
+    d = make_design()
+    f = make_fetched(tmp_path, design=d)
+    build.build(d, f)
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 123)
+    build.build(d, f)
+    assert order(rec) == ["default/1", "default/1"]
 
 
 def test_a_hung_seed_then_timing_fail_keeps_the_routed_attempt(toolchain, rec, tmp_path, monkeypatch):
-    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
-    monkeypatch.setenv("FAKE_PNR_HANG", "default/1")
+    hang(monkeypatch, "default/1")
     fmax_env(monkeypatch, default_2=20)
     _, r = run(tmp_path, clock_hz=25_175_000, max_attempts=2)
     assert r.status == "timing-fail" and r.recipe == {"synth": "default", "seed": 2}
-    assert r.timed_out is True and r.bitstream
+    assert r.timed_out is False and r.transient is False and r.bitstream
+    assert r.reason.endswith(HUNG1 + " (router did not converge)")
 
 
 def test_every_seed_timing_out_is_pnr_fail(toolchain, rec, tmp_path, monkeypatch):
-    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
-    monkeypatch.setenv("FAKE_PNR_HANG", "default/1,default/2")
+    hang(monkeypatch, "default/1,default/2")
     _, r = run(tmp_path, max_attempts=2)
-    assert r.status == "pnr-fail" and "nextpnr timed out" in r.reason
+    assert r.status == "pnr-fail" and HUNG1 in r.reason and "default/2: nextpnr killed" in r.reason
     assert [a["status"] for a in r.attempts] == ["pnr-fail", "pnr-fail"]
-    assert r.timed_out is True and r.bitstream is None
+    assert r.timed_out is False and r.bitstream is None
 
 
-def test_a_timeout_with_the_budget_expired_still_stops(toolchain, rec, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_PNR_HANG", "default/1,default/2")
+def test_a_hang_followed_by_another_failure_stays_in_the_reason(toolchain, rec, tmp_path, monkeypatch):
+    hang(monkeypatch, "default/1")
+    log = tmp_path / "pnr.log"
+    log.write_text("Info: something\n")
+    monkeypatch.setenv("FAKE_PNR_LOG", str(log))
+    monkeypatch.setenv("FAKE_PNR_EXIT", "1")
+    _, r = run(tmp_path)
+    assert r.status == "pnr-fail" and order(rec) == ["default/1", "default/2"]
+    assert "exit status 1" in r.reason and HUNG1 in r.reason
+
+
+def test_a_hang_followed_by_pack_fail_keeps_the_hang(toolchain, rec, tmp_path, monkeypatch):
+    hang(monkeypatch, "default/1")
+    monkeypatch.setenv("FAKE_ICEPACK_FAIL", "1")
+    _, r = run(tmp_path)
+    assert r.status == "pack-fail" and "icepack" in r.reason and HUNG1 in r.reason
+    assert r.timed_out is False
+
+
+def test_a_hang_in_one_variant_and_no_fit_in_the_other_is_pnr_fail(toolchain, rec, tmp_path, monkeypatch):
+    hang(monkeypatch, "default/1")
+    monkeypatch.setenv("FAKE_NOFIT", "default/2,nodffe/1")
+    _, r = run(tmp_path)
+    assert r.status == "pnr-fail" and HUNG1 in r.reason  # the hang is the more telling result
+    assert [a["status"] for a in r.attempts] == ["pnr-fail", "no-fit", "no-fit"]
+
+
+def test_a_kill_cut_short_by_the_budget_stops_and_is_not_reused(toolchain, rec, tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "FAKE_PNR_HANG", "default/1,default/2"
+    )  # NEXTPNR_TIMEOUT stays 900: the budget kills it
     d = make_design()
-    r = build.build(d, make_fetched(tmp_path, design=d), design_timeout=2)
+    f = make_fetched(tmp_path, design=d)
+    r = build.build(d, f, design_timeout=2)
     assert (r.status, r.reason) == ("pnr-fail", "design timeout")
-    assert order(rec) == ["default/1"] and r.timed_out is True
+    assert order(rec) == ["default/1"]
+    assert (r.timed_out, r.transient, r.limited) == (True, True, "time")
+    build.build(d, f, design_timeout=2)
+    assert order(rec) == ["default/1", "default/1"]  # redone, not reused
 
 
 def test_a_pnr_failure_that_is_not_a_timeout_still_stops(toolchain, rec, tmp_path, monkeypatch):

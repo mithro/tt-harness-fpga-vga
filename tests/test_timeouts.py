@@ -63,7 +63,7 @@ def test_nextpnr_timeout_kills_its_children(toolchain, rec, tmp_path, monkeypatc
     fake_tool(toolchain, "nextpnr-ice40", HANG_UNLESS_VERSION)
     monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
     _d, r = run(tmp_path)
-    assert r.status == "pnr-fail" and "nextpnr timed out" in r.reason
+    assert r.status == "pnr-fail" and "nextpnr killed after 1 s" in r.reason
     assert child_gone(rec)
 
 

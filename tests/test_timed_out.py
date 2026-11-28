@@ -43,7 +43,7 @@ def test_yosys_timeout_is_recorded_and_the_build_is_redone(toolchain, rec, tmp_p
     assert count(rec, "yosys.count") > before
 
 
-def test_nextpnr_timeout_late_in_the_sweep_keeps_the_best_attempt_and_is_not_reused(
+def test_nextpnr_timeout_late_in_the_sweep_keeps_the_best_attempt_and_is_reused(
     toolchain, rec, tmp_path, monkeypatch
 ):
     fake_tool(toolchain, "nextpnr-ice40", NEXTPNR_HANG_ON_3)
@@ -52,11 +52,12 @@ def test_nextpnr_timeout_late_in_the_sweep_keeps_the_best_attempt_and_is_not_reu
     d, r = run(tmp_path, clock_hz=20_000_000)
     assert r.status == "timing-fail" and r.bitstream
     assert r.recipe == {"synth": "default", "seed": 2} and r.fmax_hz == 12_000_000
-    assert r.timed_out is True and record(d)["timed_out"] is True
-    assert "nextpnr timed out" in r.reason
+    # killed at its full timeout: a verdict on that seed, so the result is kept like any other
+    assert r.timed_out is False and record(d)["timed_out"] is False and r.transient is False
+    assert "default/3: nextpnr killed after 1 s" in r.reason
     before = count(rec, "pnr.order")
     run(tmp_path, clock_hz=20_000_000)
-    assert count(rec, "pnr.order") > before
+    assert count(rec, "pnr.order") == before
 
 
 def test_an_ordinary_timing_fail_is_reused(toolchain, rec, tmp_path, monkeypatch):
