@@ -62,7 +62,7 @@ def test_yosys_timeout_kills_its_children(toolchain, rec, tmp_path, monkeypatch)
 def test_nextpnr_timeout_kills_its_children(toolchain, rec, tmp_path, monkeypatch):  # noqa: F811
     fake_tool(toolchain, "nextpnr-ice40", HANG_UNLESS_VERSION)
     monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
-    _d, r = run(tmp_path)
+    _d, r = run(tmp_path, max_attempts=1)  # a timeout no longer ends the sweep; one kill is what is checked
     assert r.status == "pnr-fail" and "nextpnr killed after 1 s" in r.reason
     assert child_gone(rec)
 
