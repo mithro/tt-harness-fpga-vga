@@ -804,6 +804,8 @@ def _build(
 
     Place-and-route is attempted with up to max_attempts recipes, stopping at the first that meets
     the clock. A no-fit ends the seeds of that synthesis variant, but the next variant is tried.
+    A nextpnr killed on its own timeout (a seed-dependent router livelock) does not end the sweep while the
+    design budget lasts: the next recipe is tried. Any other pnr failure does.
     Without force, a finished build of identical inputs and settings is reused, unless a tool timeout or
     the design budget cut it short (build.json has timed_out true): the timeouts are not part of the
     inputs, so such a result is redone on the next run.
@@ -920,6 +922,7 @@ def _build(
     passed = False
     stop: tuple[Status, str] | None = None  # why the sweep ended early
     last_no_fit: dict | None = None
+    hung: str | None = None  # why the latest attempt killed on its own timeout failed; the sweep went on
 
     for recipe in RECIPES:
         synth, seed = recipe["synth"], recipe["seed"]
@@ -971,7 +974,7 @@ def _build(
                 reason = _latch_reason(reason, out / f"yosys-{synth}.log", fetched) or macros.restate(
                     reason, reason, fetched
                 )
-                timed_out = budget.timed_out or budget.expired
+                timed_out = timed_out or budget.timed_out or budget.expired
                 stop = (
                     ("pnr-fail", _DESIGN_TIMEOUT)
                     if budget.expired and "timed out" in reason
@@ -1002,10 +1005,17 @@ def _build(
             continue
         if rc != 0 or report is None or not _plain(scratch, "attempt.asc"):
             attempt["status"] = "pnr-fail"
-            timed_out = rc == -1
             why = problem or ("nextpnr wrote no placed design" if rc == 0 else _why(text, rc, "nextpnr"))
             if rc > 0 and (macro := _hard_macro_reason(text, fetched)):
                 why = f"{macro}: {why}"
+            if rc == -1 and not budget.expired:
+                # Router livelocks depend on the seed: one hung seed says nothing about the next. Go on to the
+                # next recipe. timed_out stays true for the whole build whatever the later attempts do: the
+                # timeout is not part of the inputs, so build.json must never be reused (it is transient).
+                timed_out = True
+                hung = why
+                continue
+            timed_out = timed_out or rc == -1
             stop = ("pnr-fail", _DESIGN_TIMEOUT if rc == -1 and budget.expired else why)
             break
         passed = report.met  # every clock nextpnr reported passes its constraint
@@ -1034,6 +1044,8 @@ def _build(
     if best is None:
         if stop:
             return finish(stop[0], stop[1], sv2v=reader == "sv2v", sv_reader=reader == "sv")
+        if hung:  # every attempt that ran was killed on its timeout, or failed to fit
+            return finish("pnr-fail", hung, sv2v=reader == "sv2v", sv_reader=reader == "sv")
         if last_no_fit:
             return finish(
                 "no-fit",
@@ -1064,7 +1076,7 @@ def _build(
         out / "icepack.log", scratch, budget, ICEPACK_TIMEOUT,
     )  # fmt: skip
     if rc != 0:
-        timed_out = rc == -1
+        timed_out = timed_out or rc == -1
         return finish("pack-fail", _why(text, rc, "icepack"), **known)
     try:  # what the host takes from the tools' directory: only plain files, within bounds
         fd = safefile.open_dir(scratch)
@@ -1101,6 +1113,8 @@ def _build(
             shown += f" and {len(best['failing_cross']) - 3} more"
         parts.append(f"path(s) between clock domains too slow: {shown}")
     reason = "; ".join(parts) + f" (best of {len(attempts)} attempts, by main-clock fmax)"
+    if hung:
+        reason += f"; an attempt was killed and the sweep went on: {hung}"
     if stop:
         reason += f"; sweep stopped: {stop[1]}"
     return finish("timing-fail", reason, **known)
