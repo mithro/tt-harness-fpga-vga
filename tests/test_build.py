@@ -63,6 +63,7 @@ synth=$(basename "$json" .json); synth=${synth#out-}
 key="$synth/$seed"
 echo "$key" >> "$FAKE_REC/pnr.order"
 echo "asc $key" > "$asc"
+for k in $(echo "$FAKE_PNR_HANG" | tr ',' ' '); do [ "$k" = "$key" ] && sleep 60; done
 for k in $(echo "$FAKE_NOFIT" | tr ',' ' '); do
   if [ "$k" = "$key" ]; then
     echo "Info: Device utilisation:"
@@ -140,6 +141,7 @@ def toolchain(tmp_path, monkeypatch):
         "FAKE_SIDE",
         "FAKE_NOFIT",
         "FAKE_PNR_SLEEP",
+        "FAKE_PNR_HANG",
         "FAKE_YOSYS_FAIL",
         "FAKE_YOSYS_NEEDS_SV",
         "FAKE_YOSYS_MISSING",
@@ -424,6 +426,53 @@ def test_nextpnr_timeout_says_timed_out(toolchain, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_PNR_SLEEP", "5")
     _, r = run(tmp_path)
     assert r.status == "pnr-fail" and "nextpnr timed out" in r.reason
+
+
+def test_a_hung_seed_does_not_end_the_sweep(toolchain, rec, tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
+    monkeypatch.setenv("FAKE_PNR_HANG", "default/1")
+    d, r = run(tmp_path)
+    assert r.status == "ok" and r.recipe == {"synth": "default", "seed": 2}
+    assert [(a["seed"], a["status"]) for a in r.attempts] == [(1, "pnr-fail"), (2, "ok")]
+    assert order(rec) == ["default/1", "default/2"]
+    assert r.timed_out is True  # a timed-out result is never reused
+    assert json.loads((paths.design_dir("build", d.id) / "build.json").read_text())["timed_out"] is True
+
+
+def test_a_hung_seed_then_timing_fail_keeps_the_routed_attempt(toolchain, rec, tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
+    monkeypatch.setenv("FAKE_PNR_HANG", "default/1")
+    fmax_env(monkeypatch, default_2=20)
+    _, r = run(tmp_path, clock_hz=25_175_000, max_attempts=2)
+    assert r.status == "timing-fail" and r.recipe == {"synth": "default", "seed": 2}
+    assert r.timed_out is True and r.bitstream
+
+
+def test_every_seed_timing_out_is_pnr_fail(toolchain, rec, tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
+    monkeypatch.setenv("FAKE_PNR_HANG", "default/1,default/2")
+    _, r = run(tmp_path, max_attempts=2)
+    assert r.status == "pnr-fail" and "nextpnr timed out" in r.reason
+    assert [a["status"] for a in r.attempts] == ["pnr-fail", "pnr-fail"]
+    assert r.timed_out is True and r.bitstream is None
+
+
+def test_a_timeout_with_the_budget_expired_still_stops(toolchain, rec, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PNR_HANG", "default/1,default/2")
+    d = make_design()
+    r = build.build(d, make_fetched(tmp_path, design=d), design_timeout=2)
+    assert (r.status, r.reason) == ("pnr-fail", "design timeout")
+    assert order(rec) == ["default/1"] and r.timed_out is True
+
+
+def test_a_pnr_failure_that_is_not_a_timeout_still_stops(toolchain, rec, tmp_path, monkeypatch):
+    log = tmp_path / "pnr.log"
+    log.write_text("Info: something\n")
+    monkeypatch.setenv("FAKE_PNR_LOG", str(log))
+    monkeypatch.setenv("FAKE_PNR_EXIT", "1")
+    _, r = run(tmp_path)
+    assert r.status == "pnr-fail" and len(r.attempts) == 1 and order(rec) == ["default/1"]
+    assert r.timed_out is False
 
 
 def test_real_icepack_header_is_accepted(toolchain, tmp_path):  # FF 00 00 FF, preamble at byte 4
