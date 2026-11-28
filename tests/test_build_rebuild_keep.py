@@ -7,7 +7,7 @@ rebuild, or one of other inputs, replaces it as always."""
 import hashlib
 import json
 
-from test_build import NEXTPNR, fake_tool, rec, run, toolchain  # noqa: F401
+from test_build import NEXTPNR, fake_tool, make_design, make_fetched, rec, toolchain  # noqa: F401
 from test_timed_out import FMAX, NEXTPNR_HANG_ON_3
 
 from tthfv import build, paths
@@ -16,6 +16,16 @@ ARGS_LINE = 'echo "$@" >> "$FAKE_REC/nextpnr.args"'
 NEXTPNR_HANG_ON_2 = NEXTPNR.replace(ARGS_LINE, ARGS_LINE + '\ncase "$*" in *"--seed 2"*) sleep 60;; esac')
 NEXTPNR_HANG_ALWAYS = NEXTPNR.replace(ARGS_LINE, ARGS_LINE + "\nsleep 60")
 CLOCK = 20_000_000  # FMAX's figures (10 and 12 MHz) are below it: a timing-fail that keeps the best bitstream
+
+
+BUDGET = (
+    3  # seconds: a hung nextpnr is killed by the design budget, not at its own timeout (that is a verdict)
+)
+
+
+def run(tmp_path, budget=BUDGET, **kw):
+    d = make_design(**kw)
+    return d, build.build(d, make_fetched(tmp_path, design=d), design_timeout=budget)
 
 
 def out_dir(d):
@@ -28,9 +38,8 @@ def files(d) -> dict[str, str]:
 
 
 def cut_short_with_a_bitstream(toolchain, tmp_path, monkeypatch):
-    """The first run: seeds 1 and 2 complete (12 MHz the best), seed 3 hangs and times out."""
+    """The first run: seeds 1 and 2 complete (12 MHz the best), seed 3 hangs and the design budget kills it."""
     fake_tool(toolchain, "nextpnr-ice40", NEXTPNR_HANG_ON_3)
-    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
     monkeypatch.setenv("FAKE_FMAX", FMAX)
     d, r = run(tmp_path, clock_hz=CLOCK)
     assert r.status == "timing-fail" and r.bitstream and r.fmax_hz == 12_000_000 and r.timed_out, r
@@ -69,7 +78,7 @@ def test_a_complete_rebuild_replaces_the_earlier_record(toolchain, rec, tmp_path
     d, _first, _before = cut_short_with_a_bitstream(toolchain, tmp_path, monkeypatch)
     fake_tool(toolchain, "nextpnr-ice40", NEXTPNR)
     monkeypatch.setenv("FAKE_FMAX", "default/1=9.0")  # complete, and worse: still the new one counts
-    _d, r = run(tmp_path, clock_hz=CLOCK)
+    _d, r = run(tmp_path, budget=3600, clock_hz=CLOCK)
     assert not r.timed_out and not r.transient and r.rebuild_note == "", r
     assert r.status == "timing-fail" and r.fmax_hz == 10_000_000, r  # below the earlier 12 MHz
     assert json.loads((out_dir(d) / "build.json").read_text())["attempts"] == r.attempts
