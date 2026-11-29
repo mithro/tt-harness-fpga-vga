@@ -18,9 +18,7 @@ NEXTPNR_HANG_ALWAYS = NEXTPNR.replace(ARGS_LINE, ARGS_LINE + "\nsleep 60")
 CLOCK = 20_000_000  # FMAX's figures (10 and 12 MHz) are below it: a timing-fail that keeps the best bitstream
 
 
-BUDGET = (
-    3  # seconds: a hung nextpnr is killed by the design budget, not at its own timeout (that is a verdict)
-)
+BUDGET = 10  # seconds: a hung nextpnr is killed by the design budget, not at its own timeout (a verdict)
 
 
 def run(tmp_path, budget=BUDGET, **kw):

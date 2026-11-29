@@ -131,6 +131,8 @@ class BuildResult:
     verilator_flags: list[str] = field(default_factory=list)  # override flags; the -D ones reach yosys too
     # True if a tool timeout or the design budget ended the build or cut the sweep short. The inputs
     # digest does not include the timeouts, so such a result is never reused: the next run redoes it.
+    # Not set for a nextpnr killed at its full per-attempt timeout (a verdict on that seed, see nextpnr_timeout), nor
+    # when the budget cut the run short after every earlier attempt was such a verdict.
     timed_out: bool = False
     # "bwrap" or "none": whether the tools ran in the sandbox. Not part of inputs_sha256, so a result is
     # reused whichever way it was made.
@@ -792,7 +794,12 @@ def build(
         # a design that leaves something that cannot be deleted is misbehaving: the stage failed
         (out / BITSTREAM).unlink(missing_ok=True)
         result = dataclasses.replace(
-            result, status="pack-fail", reason=note, transient=True, bitstream=None, bitstream_sha256=None
+            result,
+            status="pack-fail",
+            reason="; ".join(filter(None, [note, result.reason])),
+            transient=True,
+            bitstream=None,
+            bitstream_sha256=None,
         )
         _write_result(out, result)
     return _settle(out, trash, result, held.get("previous"))
@@ -812,15 +819,18 @@ def _build(
     the clock. A no-fit ends the seeds of that synthesis variant, but the next variant is tried.
     A nextpnr killed at its full per-attempt timeout (a seed-dependent router livelock) is a verdict on that
     recipe: the attempt is pnr-fail, the reason (also kept in the final reason) names it, and the next recipe is
-    tried. A kill cut short by the design budget, and any other pnr failure, ends the sweep.
+    tried. A kill cut short by the design budget, and any other pnr failure, ends the sweep; if every
+    earlier attempt was such a verdict, that sweep too is a settled pnr-fail verdict.
     Without force, a finished build of identical inputs and settings is reused, unless a tool timeout or
     the design budget cut it short (build.json has timed_out true): the timeouts are not part of the
-    inputs, so such a result is redone on the next run.
+    inputs, so such a result is redone on the next run. A full-timeout verdict is not such a cut: its
+    record is reused while NEXTPNR_TIMEOUT equals build.json's nextpnr_timeout, else redone.
 
     design_timeout is the wall-clock budget in seconds for the whole build of this design. Once it is
     used up no further attempt is started (a running tool is killed at the deadline); the result is the
     best attempt so far, or pnr-fail with the reason "design timeout" if there is none. Either way
-    the result has timed_out set.
+    the result has timed_out set, except when the budget cut a nextpnr run short and every attempt before it
+    was a full-timeout verdict (see above).
 
     held: filled with {"previous": the earlier record of the same inputs, or None}; its files are then in
     out/HELD until build() settles which record stays (_settle).
@@ -1025,6 +1035,14 @@ def _build(
             why = problem or ("nextpnr wrote no placed design" if rc == 0 else _why(text, rc, "nextpnr"))
             if rc > 0 and (macro := _hard_macro_reason(text, fetched)):
                 why = f"{macro}: {why}"
+            if rc == -1 and not full and hung and len(hung) == len(attempts) - 1:
+                # The budget cut this run short, but every attempt before it was a full-timeout verdict: no
+                # attempt routed and none failed otherwise. Another run would hang the same way, so the whole
+                # sweep is a settled verdict (not timed_out, not transient), reused while NEXTPNR_TIMEOUT stands.
+                budget.timed_out = was_timed_out
+                hung.append(f"{synth}/{seed}: nextpnr cut short by the design budget")
+                stop = ("pnr-fail", _DESIGN_TIMEOUT)
+                break
             if rc == -1 and full:
                 budget.timed_out = was_timed_out  # a verdict, not a cut-short run: see hung
                 hung.append(
