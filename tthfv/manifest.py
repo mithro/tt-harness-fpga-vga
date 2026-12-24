@@ -24,7 +24,7 @@ DEFAULT_CLOCK_HZ = 25_175_000
 EXTRAS_DEFAULT = paths.REPO_ROOT / "designs" / "extra.json"
 # The videos repo lists its calibration patterns (shuttle "testpatterns") in data/targets.json. They are
 # simulated but never published, and consumers skip them: docs/consumers.md at videos repo commit
-# e34bb370241ba344376c5c5c61e5f85d2aeb1908. This harness has its own calibration designs in
+# fd6b16f2cb2d3691a0430c2ef02871552b040d25. This harness has its own calibration designs in
 # designs/extra.json.
 SKIPPED_SHUTTLES = frozenset({"testpatterns"})
 _PORTS = ("ui", "uo", "uio")
