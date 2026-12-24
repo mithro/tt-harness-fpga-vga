@@ -131,6 +131,8 @@ class BuildResult:
     verilator_flags: list[str] = field(default_factory=list)  # override flags; the -D ones reach yosys too
     # True if a tool timeout or the design budget ended the build or cut the sweep short. The inputs
     # digest does not include the timeouts, so such a result is never reused: the next run redoes it.
+    # Not set for a nextpnr killed at its full per-attempt timeout (a verdict on that seed, see nextpnr_timeout), nor
+    # when the budget cut the run short after every earlier attempt was such a verdict.
     timed_out: bool = False
     # "bwrap" or "none": whether the tools ran in the sandbox. Not part of inputs_sha256, so a result is
     # reused whichever way it was made.
@@ -168,6 +170,10 @@ class BuildResult:
     # Set on an earlier record that was kept because a later rebuild of the same inputs was cut short and ended worse
     # (no bitstream, or a slower main clock): when, how it was cut short, and why this record was kept. See _settle.
     rebuild_note: str = ""
+    # NEXTPNR_TIMEOUT of the run, only if a nextpnr attempt was killed at it (a verdict on that seed, see _build); else
+    # None, as in every older record. Not part of inputs_sha256 (that would redo every build): _cached reuses such a
+    # record only while NEXTPNR_TIMEOUT is still this value.
+    nextpnr_timeout: int | None = None
 
 
 class _Budget:
@@ -593,6 +599,8 @@ def _cached(out: Path, digest: str, expected=None) -> BuildResult | None:
     result = _matching(out, digest, expected)
     if result is None or result.timed_out or result.transient:
         return None
+    if result.nextpnr_timeout is not None and result.nextpnr_timeout != NEXTPNR_TIMEOUT:
+        return None  # it holds a verdict of a longer or shorter wait than today's
     if result.status == "synth-fail" and (not isinstance(result.ladder, int) or result.ladder < LADDER):
         return None
     return result
@@ -786,7 +794,12 @@ def build(
         # a design that leaves something that cannot be deleted is misbehaving: the stage failed
         (out / BITSTREAM).unlink(missing_ok=True)
         result = dataclasses.replace(
-            result, status="pack-fail", reason=note, transient=True, bitstream=None, bitstream_sha256=None
+            result,
+            status="pack-fail",
+            reason="; ".join(filter(None, [note, result.reason])),
+            transient=True,
+            bitstream=None,
+            bitstream_sha256=None,
         )
         _write_result(out, result)
     return _settle(out, trash, result, held.get("previous"))
@@ -804,14 +817,20 @@ def _build(
 
     Place-and-route is attempted with up to max_attempts recipes, stopping at the first that meets
     the clock. A no-fit ends the seeds of that synthesis variant, but the next variant is tried.
+    A nextpnr killed at its full per-attempt timeout (a seed-dependent router livelock) is a verdict on that
+    recipe: the attempt is pnr-fail, the reason (also kept in the final reason) names it, and the next recipe is
+    tried. A kill cut short by the design budget, and any other pnr failure, ends the sweep; if every
+    earlier attempt was such a verdict, that sweep too is a settled pnr-fail verdict.
     Without force, a finished build of identical inputs and settings is reused, unless a tool timeout or
     the design budget cut it short (build.json has timed_out true): the timeouts are not part of the
-    inputs, so such a result is redone on the next run.
+    inputs, so such a result is redone on the next run. A full-timeout verdict is not such a cut: its
+    record is reused while NEXTPNR_TIMEOUT equals build.json's nextpnr_timeout, else redone.
 
     design_timeout is the wall-clock budget in seconds for the whole build of this design. Once it is
     used up no further attempt is started (a running tool is killed at the deadline); the result is the
     best attempt so far, or pnr-fail with the reason "design timeout" if there is none. Either way
-    the result has timed_out set.
+    the result has timed_out set, except when the budget cut a nextpnr run short and every attempt before it
+    was a full-timeout verdict (see above).
 
     held: filled with {"previous": the earlier record of the same inputs, or None}; its files are then in
     out/HELD until build() settles which record stays (_settle).
@@ -882,6 +901,11 @@ def _build(
     }
     defs = tuple(defines(_verilator_flags(design)))
     attempts: list[dict] = []
+    # The attempts nextpnr was killed on at its full per-attempt timeout, "<synth>/<seed>: ...". The router livelock
+    # depends only on the placement, which the seed fixes, so with the toolchain pinned it is a verdict on that
+    # recipe, not a transient failure: it sets neither timed_out nor transient, so a result with a hung attempt is
+    # reused like any other while NEXTPNR_TIMEOUT is unchanged (BuildResult.nextpnr_timeout; see _cached).
+    hung: list[str] = []
     pdk: tuple[Path, str, bool] | None = None  # set once yosys has failed for want of PDK cell models
     reset_vlog = False  # set once yosys has failed in a file of the toolchain (RESET_VLOG)
 
@@ -895,6 +919,7 @@ def _build(
             seconds=seconds,
             attempts=attempts,
             timed_out=timed_out,
+            nextpnr_timeout=NEXTPNR_TIMEOUT if hung else None,
             # "unknown" and "disk-free" say nothing lasting about the design (a killed wrapper; a filesystem that other
             # processes were filling): never reused, the next run does the build again
             transient=timed_out or budget.limited in ("unknown", "disk-free"),
@@ -920,6 +945,9 @@ def _build(
     passed = False
     stop: tuple[Status, str] | None = None  # why the sweep ended early
     last_no_fit: dict | None = None
+
+    def noted(reason: str) -> str:
+        return "; ".join([reason, *hung] if reason else hung)
 
     for recipe in RECIPES:
         synth, seed = recipe["synth"], recipe["seed"]
@@ -971,7 +999,7 @@ def _build(
                 reason = _latch_reason(reason, out / f"yosys-{synth}.log", fetched) or macros.restate(
                     reason, reason, fetched
                 )
-                timed_out = budget.timed_out or budget.expired
+                timed_out = timed_out or budget.timed_out or budget.expired
                 stop = (
                     ("pnr-fail", _DESIGN_TIMEOUT)
                     if budget.expired and "timed out" in reason
@@ -984,6 +1012,8 @@ def _build(
             except (safefile.NotPlainFile, reports.ReportError) as e:
                 stop = ("synth-fail", f"yosys's statistics are unusable: {e}")
                 break
+        full = budget.left >= NEXTPNR_TIMEOUT  # False: the budget cuts this run short of its own timeout
+        was_timed_out = budget.timed_out
         rc, text, report, problem = _place_and_route(
             design, out, synth, seed, budget, reports.has_registers(cells_by_synth[synth]),
             latches=bool(pdk and pdk[2]),
@@ -1002,10 +1032,24 @@ def _build(
             continue
         if rc != 0 or report is None or not _plain(scratch, "attempt.asc"):
             attempt["status"] = "pnr-fail"
-            timed_out = rc == -1
             why = problem or ("nextpnr wrote no placed design" if rc == 0 else _why(text, rc, "nextpnr"))
             if rc > 0 and (macro := _hard_macro_reason(text, fetched)):
                 why = f"{macro}: {why}"
+            if rc == -1 and not full and hung and len(hung) == len(attempts) - 1:
+                # The budget cut this run short, but every attempt before it was a full-timeout verdict: no
+                # attempt routed and none failed otherwise. Another run would hang the same way, so the whole
+                # sweep is a settled verdict (not timed_out, not transient), reused while NEXTPNR_TIMEOUT stands.
+                budget.timed_out = was_timed_out
+                hung.append(f"{synth}/{seed}: nextpnr cut short by the design budget")
+                stop = ("pnr-fail", _DESIGN_TIMEOUT)
+                break
+            if rc == -1 and full:
+                budget.timed_out = was_timed_out  # a verdict, not a cut-short run: see hung
+                hung.append(
+                    f"{synth}/{seed}: nextpnr killed after {NEXTPNR_TIMEOUT} s (router did not converge)"
+                )
+                continue
+            timed_out = timed_out or rc == -1
             stop = ("pnr-fail", _DESIGN_TIMEOUT if rc == -1 and budget.expired else why)
             break
         passed = report.met  # every clock nextpnr reported passes its constraint
@@ -1033,7 +1077,9 @@ def _build(
 
     if best is None:
         if stop:
-            return finish(stop[0], stop[1], sv2v=reader == "sv2v", sv_reader=reader == "sv")
+            return finish(stop[0], noted(stop[1]), sv2v=reader == "sv2v", sv_reader=reader == "sv")
+        if hung:  # every attempt that ran was killed on its timeout, or failed to fit
+            return finish("pnr-fail", noted(""), sv2v=reader == "sv2v", sv_reader=reader == "sv")
         if last_no_fit:
             return finish(
                 "no-fit",
@@ -1064,8 +1110,8 @@ def _build(
         out / "icepack.log", scratch, budget, ICEPACK_TIMEOUT,
     )  # fmt: skip
     if rc != 0:
-        timed_out = rc == -1
-        return finish("pack-fail", _why(text, rc, "icepack"), **known)
+        timed_out = timed_out or rc == -1
+        return finish("pack-fail", noted(_why(text, rc, "icepack")), **known)
     try:  # what the host takes from the tools' directory: only plain files, within bounds
         fd = safefile.open_dir(scratch)
         try:
@@ -1078,17 +1124,17 @@ def _build(
             os.close(fd)
     except safefile.NotPlainFile as e:
         return finish(
-            "pack-fail", f"the tools' output was not a plain file of an expected size: {e}", **known
+            "pack-fail", noted(f"the tools' output was not a plain file of an expected size: {e}"), **known
         )
     safefile.write_file(out / BITSTREAM, data)
     if PREAMBLE not in data[:64]:
         (out / BITSTREAM).unlink()
         return finish(
-            "pack-fail", "bitstream has no iCE40 preamble 7E AA 99 7E in its first 64 bytes", **known
+            "pack-fail", noted("bitstream has no iCE40 preamble 7E AA 99 7E in its first 64 bytes"), **known
         )
     known |= {"bitstream": BITSTREAM, "bitstream_sha256": hashlib.sha256(data).hexdigest()}
     if passed:
-        return finish("ok", **known)
+        return finish("ok", noted(""), **known)
     parts = []
     if best["failing"]:
         shown = ", ".join(f"{n} {hz / 1e6:.2f} MHz" for n, hz in best["failing"][:5])
@@ -1101,6 +1147,7 @@ def _build(
             shown += f" and {len(best['failing_cross']) - 3} more"
         parts.append(f"path(s) between clock domains too slow: {shown}")
     reason = "; ".join(parts) + f" (best of {len(attempts)} attempts, by main-clock fmax)"
+    reason = noted(reason)
     if stop:
         reason += f"; sweep stopped: {stop[1]}"
     return finish("timing-fail", reason, **known)

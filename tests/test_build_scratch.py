@@ -128,9 +128,9 @@ def test_a_build_whose_scratch_could_not_be_removed_is_not_reused_and_keeps_no_b
 
 
 def test_timeouts_are_transient_too(toolchain, rec, tmp_path, monkeypatch):
-    monkeypatch.setattr(build, "NEXTPNR_TIMEOUT", 1)
-    monkeypatch.setenv("FAKE_PNR_SLEEP", "5")
-    _d, r = run(tmp_path, max_attempts=1)
+    monkeypatch.setenv("FAKE_PNR_SLEEP", "5")  # the design budget kills nextpnr, well before its own timeout
+    d = make_design()
+    r = build.build(d, make_fetched(tmp_path, design=d), design_timeout=2, max_attempts=1)
     assert r.timed_out is True and r.transient is True
 
 
